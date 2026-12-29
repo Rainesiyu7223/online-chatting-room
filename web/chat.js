@@ -27,7 +27,7 @@ function showView(view, beats = []) {
 
 function display(msg) {
   const item = document.createElement('article');
-  if (own.has(msg.message_id)) item.className = 'mine';
+  if (msg.username === user) item.className = 'mine';
   const label = document.createElement('div');
   label.textContent = msg.username + '  ·  #' + msg.seq;
   const body = document.createElement('span');
