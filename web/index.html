@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orbit · Group 32</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/chat.js"></script>
+</head>
+<body>
+<main>
+<aside>
+  <div class="brand"><svg width="35" height="35" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="20" cy="20" r="13"/><ellipse cx="20" cy="20" rx="20" ry="6" transform="rotate(-32 20 20)"/><circle cx="30" cy="7" r="3" fill="currentColor"/></svg>Orbit</div>
+  <div class="info"><small>CONNECTED SERVER</small><strong id="server">Connecting…</strong><span id="port">Local network</span></div>
+  <div class="info"><small>LAST SEQUENCE</small><strong id="seq">—</strong></div>
+  <footer>GROUP 32 &nbsp; / &nbsp; WS 26–27</footer>
+</aside>
+<section>
+<header><h1><span>#</span> General</h1><details id="group">
+  <summary>Group View <span id="count">0</span></summary>
+  <div id="members"></div>
+</details><div id="status" role="status">Connecting</div><button hidden id="leave">Leave</button></header>
+<div id="welcome">
+  <div class="symbol" aria-hidden="true">✦</div>
+  <h2>Join the conversation</h2>
+  <p>Choose a display name to chat with everyone in General.</p>
+  <form id="join"><label for="name">Display name</label>
+    <input id="name" required autocomplete="nickname" placeholder="Your name">
+    <button id="enter" disabled>Join room &nbsp; →</button>
+  </form>
+</div>
+<div id="log" role="log" aria-label="General messages" hidden></div>
+<form id="compose" hidden>
+  <input id="message" aria-label="Message" required autocomplete="off" placeholder="Message #General">
+  <button id="send" aria-label="Send message"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 4 22 12 3 20 6 12Z M6 12H22"/></svg></button>
+</form>
+<div id="error" role="alert"></div>
+</section>
+</main>
+</body></html>
