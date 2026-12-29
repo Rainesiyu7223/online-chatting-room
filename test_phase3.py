@@ -66,7 +66,7 @@ class StreamTests(unittest.TestCase):
         self.addCleanup(b.close)
         b.settimeout(3)
         b.sendall(encode(dict(type="READY", last_seq=0, view=[self.leader.server_address])))
-        b.sendall(encode(dict(type="VIEW", last_seq=0, sessions=[self.leader.room_id, "a"*32],
+        b.sendall(encode(dict(type="VIEW", committed=0, last_seq=0, sessions=[self.leader.room_id, "a"*32],
                               view=[self.leader.server_address, ("127.0.0.1", 5003)])))
         with patch("run_server.uuid.uuid4") as uid:
             uid.return_value.hex = "a"*32
@@ -80,9 +80,12 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(receive(stream)["last_seq"], 0)
         for i in (1, 3, 3):
             b.sendall(encode(message(i)))
+        self.assertEqual(receive(reader), dict(type="REPLICA_ACK", last_seq=1))
+        b.sendall(encode(dict(type="COMMIT", last_seq=3)))
         for _ in range(2):
             self.assertEqual(receive(reader), dict(type="NACK", first=2, last=2))
         b.sendall(encode(message(2)))
+        self.assertEqual(receive(reader), dict(type="REPLICA_ACK", last_seq=3))
         self.assertEqual([receive(stream) for _ in range(3)], [message(i) for i in (1, 2, 3)])
 
     def test_peer_range(self):

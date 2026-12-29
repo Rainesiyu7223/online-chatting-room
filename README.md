@@ -363,8 +363,36 @@ on the same port as clients. PEER begins synchronization. READY contains
 last_seq, followed by that many historical MESSAGE frames, then live
 traffic. The follower finishes initial replay before accepting clients. A follower
 sends FORWARD with username, message_id and content. The leader filters
-duplicate IDs, assigns seq, and broadcasts MESSAGE to all connected peers
-and local clients. Followers only deliver the ordered echo to local clients.
+duplicate IDs, assigns seq, and sends MESSAGE to the replication streams.
+All servers in a room must run this protocol version.
+
+### Replication and client confirmation
+
+A follower sends a cumulative REPLICA_ACK for its contiguous in-memory log.
+With active replicas, one admitted follower's ACK is sufficient. The leader
+advances its committed index and sends COMMIT to followers. SYNCED also
+acknowledges the replayed prefix. A follower never exposes a gap, even if a
+COMMIT arrives before a missing message. While waiting it retries the last
+ACK every second, so an idle room can recover lost control frames.
+
+Terminal echoes, WELCOME cursors, replay, and HTTP history all use the
+committed prefix. HTTP 202 only means accepted for processing. If the leader
+fails before replication, the live client retries its pending ID from its
+last confirmed position. A surviving copy is reconciled during election and
+deduplicated on retry. With other survivors, the winner waits for replay
+confirmation before publishing its newly recovered tail.
+
+A standalone server can commit locally with no redundancy. If the last
+replica disconnects with an outstanding write, that write and subsequent
+messages wait for a replica to rejoin. Start or restart a follower to
+resume confirmation. This protects ordering at the cost of availability.
+There is no disk persistence, partition consensus or guarantee if all
+copies of a confirmed record are lost. Keep the sender open until echo.
+
+Run `python3 -m unittest -v test_phase7` for pre/post-replication crashes,
+lost ACK and COMMIT, rejoin and visibility tests.
+
+
 There is no peer authentication. Anyone with access can claim to be a peer.
 
 On a sequence gap, followers hold later frames and send a NACK with
@@ -402,5 +430,5 @@ queues are disconnected. The demo retains IDs in memory for the session.
 
 ## Next integration steps (proposed, not implemented)
 
-- Ordering — add commit acknowledgements and define partition behavior.
+- Ordering — define partition behavior and quorum membership.
 - Client — consider persisting pending sends across process restarts.

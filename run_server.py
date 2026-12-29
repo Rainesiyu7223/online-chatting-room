@@ -46,6 +46,9 @@ class ChatServer(socketserver.ThreadingTCPServer):
         self.web_port = web_port
         self.web_ports = [web_port]
         self.history = History()
+        # Log length includes tentative records. Only this prefix is client-visible.
+        self.committed = 0
+        self.commit_target = 0
         self.stopped = threading.Event()
         self.leader = leader
         self.upstream = None
@@ -102,6 +105,10 @@ class ChatServer(socketserver.ThreadingTCPServer):
             if (initial[0] != view[0] or self.server_address not in view or log.pending
                     or msg.get("last_seq") != len(log) or type(epoch) is not int):
                 raise ValueError("Incomplete admission")
+            # Acknowledge the part of the continuous replay not covered by SYNCED
+            # before publishing the new socket to other writer threads.
+            if len(log) > cursor:
+                link.sendall(encode(dict(type="REPLICA_ACK", last_seq=len(log))))
             link.settimeout(None)
             with self.lock:
                 if self.closed or (term is not None and (epoch != term or self.bully.term > epoch)):
@@ -109,7 +116,10 @@ class ChatServer(socketserver.ThreadingTCPServer):
                 for old in election.snapshot(self.history):
                     if old["seq"] > len(log) or log.entries[old["seq"] - 1] != old:
                         raise ValueError("Coordinator history conflicts with local history")
-                self.install(log, link, view, msg.get("sessions"), epoch)
+                committed = msg.get("committed")
+                if type(committed) is not int or not self.committed <= committed <= len(log):
+                    raise ValueError("Invalid admission commit index")
+                self.install(log, link, view, msg.get("sessions"), epoch, committed)
                 self.cluster_id = cluster
                 self.web_ports = msg.get("web_ports", [])
             threading.Thread(target=self.follow, args=(stream, link), daemon=True).start()
@@ -118,7 +128,7 @@ class ChatServer(socketserver.ThreadingTCPServer):
             link.close()
             raise
 
-    def install(self, log, link, view, sessions, term):
+    def install(self, log, link, view, sessions, term, committed):
         # The old reader must never deliver into a new term.
         monitor = heartbeat.Monitor(self.server_address, self.room_id)
         monitor.counter = self.monitor.counter
@@ -137,7 +147,9 @@ class ChatServer(socketserver.ThreadingTCPServer):
             disconnect(previous)
             previous.close()
         self.peers.clear()
-        missed = log.entries[len(self.history):]
+        # An existing client may already have the prefix but not the tentative tail.
+        missed = log.entries[self.committed:committed]
+        self.committed = self.commit_target = committed
         self.history = log
         for client in list(self.clients):
             if client.peer:
@@ -220,13 +232,19 @@ class ChatServer(socketserver.ThreadingTCPServer):
                             if view[0] != self.leader or self.server_address not in view:
                                 raise ValueError("Invalid group view")
                             self.monitor.update(view, msg.get("sessions"))
+                            self.apply_commit(msg["committed"])
                             self.view = view
                             self.web_ports = msg.get("web_ports", [])
                             self.bully.check_view()
+                    elif msg.get("type") == "COMMIT":
+                        with self.lock:
+                            if self.upstream is not link or self.election_needed.is_set():
+                                return
+                            self.apply_commit(msg["last_seq"])
                     else:
                         mid, body = payload(msg, "MESSAGE")
                         self.deliver(msg["username"], mid, body, seq=msg.get("seq"), link=link)
-        except (OSError, EOFError, ValueError):
+        except (OSError, EOFError, ValueError, KeyError):
             self.lost("Leader TCP link lost or invalid", link)
 
     def broadcast_view(self):
@@ -244,16 +262,18 @@ class ChatServer(socketserver.ThreadingTCPServer):
         self.bully.check_view()
         self.web_ports = [self.web_port] + [self.peers[node].web_port for node in self.view[1:]]
         frame = dict(type="VIEW", view=self.view, sessions=sessions, web_ports=self.web_ports,
-                     term=self.bully.term, last_seq=len(self.history))
+                     term=self.bully.term, last_seq=len(self.history), committed=self.committed)
         for peer in self.peers.values():
             try:
                 peer.outbox.put_nowait([frame])
             except queue.Full:
                 disconnect(peer.request)
 
-    def send_upstream(self, msg):
+    def send_upstream(self, msg, expected=None):
         with self.lock:
             link = self.upstream
+            if expected is not None and link is not expected:
+                return
             if not link or self.closed or self.election_needed.is_set():
                 raise OSError("Upstream unavailable")
         try:
@@ -279,8 +299,55 @@ class ChatServer(socketserver.ThreadingTCPServer):
         while not self.stopped.wait(1):
             try:
                 self.request_gap()
+                # Retry the final ACK if either direction missed a control frame.
+                with self.lock:
+                    link = self.upstream
+                    end = len(self.history)
+                    pending = link and self.commit_target < end
+                if pending:
+                    self.send_upstream(dict(type="REPLICA_ACK", last_seq=end, retry=True),
+                                       expected=link)
             except OSError:
                 continue
+
+    def fanout(self, batch, peers):
+        """Called under lock. A syncing peer needs records but not COMMIT before VIEW."""
+        for client in tuple(self.clients):
+            if client.peer != peers:
+                continue
+            if peers and batch[0]["type"] == "COMMIT" and client not in self.peers.values():
+                continue
+            try:
+                client.outbox.put_nowait(batch)
+            except queue.Full:
+                self.clients.discard(client)
+                disconnect(client.request)
+
+    def apply_commit(self, seq):
+        """Under lock, never expose a hole, even when COMMIT overtakes NACK repair."""
+        if type(seq) is not int or seq < 0:
+            raise ValueError("Invalid commit index")
+        self.commit_target = max(self.commit_target, seq)
+        end = min(self.commit_target, len(self.history))
+        if end <= self.committed:
+            return
+        batch = self.history.entries[self.committed:end]
+        self.committed = end
+        self.fanout(batch, peers=False)
+        if not self.leader:
+            self.fanout([dict(type="COMMIT", last_seq=end)], peers=True)
+
+    def acknowledge(self, node, peer, seq, retry=False):
+        with self.lock:
+            if (self.closed or self.leader or self.election_needed.is_set()
+                    or self.peers.get(node) is not peer or peer not in self.clients):
+                return
+            if type(seq) is not int or not 0 <= seq <= len(self.history):
+                raise ValueError("Invalid replica acknowledgement")
+            if retry and seq <= self.committed:
+                peer.outbox.put_nowait([dict(type="COMMIT", last_seq=self.committed)])
+            else:
+                self.apply_commit(seq)
 
     def publish(self, name, msg):
         mid, body = payload(msg, "CHAT")
@@ -290,7 +357,7 @@ class ChatServer(socketserver.ThreadingTCPServer):
             self.deliver(name, mid, body)
 
     def deliver(self, name, mid, body, seq=None, peer=None, link=None):
-        slow = set()
+        ack = None
         with self.lock:
             if self.closed or self.election_needed.is_set():
                 raise OSError("Service paused")
@@ -308,15 +375,19 @@ class ChatServer(socketserver.ThreadingTCPServer):
             released = self.history.append(dict(type="MESSAGE", message_id=mid, content=body,
                                                 username=name, seq=seq))
             gap = self.history.gap()
-            if released:
-                for client in self.clients:
-                    try:
-                        client.outbox.put_nowait(released)
-                    except queue.Full:
-                        slow.add(client)
-                self.clients.difference_update(slow)
-        for client in slow:
-            disconnect(client.request)
+            if self.leader:
+                if released:
+                    self.apply_commit(self.commit_target)
+                    ack = len(self.history)
+            elif released:
+                self.fanout(released, peers=True)
+                # Losing a replica cannot confirm an outstanding write. Also
+                # wait for survivors to rejoin after an election.
+                if (not self.peers and not self.bully.recovering
+                        and self.committed == seq - 1):
+                    self.apply_commit(seq)
+        if ack is not None:
+            self.send_upstream(dict(type="REPLICA_ACK", last_seq=ack), expected=link)
         if gap and gap != previous:
             self.request_gap()
 
@@ -362,7 +433,7 @@ class ClientHandler(socketserver.StreamRequestHandler):
                     return
                 kind = "READY" if self.peer else "WELCOME"
                 history = self.server.history
-                cursor = len(history)
+                cursor = len(history) if self.peer else self.server.committed
                 welcome = dict(type=kind, last_seq=cursor)
                 after = cursor
                 if self.peer:
@@ -378,7 +449,7 @@ class ClientHandler(socketserver.StreamRequestHandler):
                                 (after and history.entries[after-1]["message_id"] != join.get("anchor"))):
                             return
                     welcome.update(cluster=self.server.cluster_id, view=self.server.view,
-                                   anchor=history.entries[-1]["message_id"] if cursor else None)
+                                   anchor=history.entries[cursor-1]["message_id"] if cursor else None)
                 self.outbox.put_nowait([welcome])
                 if after < cursor:
                     self.outbox.put_nowait(history.replay(after + 1, cursor))
@@ -386,13 +457,17 @@ class ClientHandler(socketserver.StreamRequestHandler):
             threading.Thread(target=self.write_loop, daemon=True).start()
             if self.peer:
                 ack = receive(self.rfile)
-                if ack.get("type") != "SYNCED" or ack.get("last_seq") != cursor:
+                if (ack.get("type") != "SYNCED" or type(ack.get("last_seq")) is not int
+                        or ack["last_seq"] != cursor):
                     return
                 with self.server.lock:
                     if (self.server.election_needed.is_set() or self not in self.server.clients or node in self.server.view
                             or self.session in self.server.monitor.sessions.values()
                             or len(self.server.view) >= 64):
                         return
+                    # SYNCED proves the initial replay. Advance before admission
+                    # so this peer learns the boundary in VIEW, never a stray COMMIT.
+                    self.server.apply_commit(cursor)
                     self.server.peers[node] = self
                     self.server.broadcast_view()
             while True:
@@ -400,6 +475,9 @@ class ClientHandler(socketserver.StreamRequestHandler):
                 if not self.peer and msg.get("type") == "PING":
                     with self.server.lock:
                         self.outbox.put_nowait([dict(type="PONG", view=self.server.view)])
+                elif self.peer and msg.get("type") == "REPLICA_ACK":
+                    self.server.acknowledge(node, self, msg.get("last_seq"),
+                                            retry=msg.get("retry") is True)
                 elif self.peer and msg.get("type") == "NACK":
                     with self.server.lock:
                         batch = self.server.history.replay(msg.get("first"), msg.get("last"))

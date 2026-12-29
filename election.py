@@ -189,7 +189,10 @@ class Bully:
                 return
             self.departed.clear()
             self.recovering = survivors.copy()
-            s.install(merged, None, (self.me,), [s.room_id], term)
+            # With other survivors, wait for their SYNCED before exposing
+            # a tentative tail that may exist only on this candidate.
+            boundary = s.committed if survivors else len(merged)
+            s.install(merged, None, (self.me,), [s.room_id], term, boundary)
         print(f"Leader {self.me} term {term}, recovered #{len(merged)}", flush=True)
         for addr, sid in survivors.items():
             try:

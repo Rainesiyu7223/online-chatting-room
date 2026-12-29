@@ -85,9 +85,9 @@ class Handler(BaseHTTPRequestHandler):
             ports = [port for (host, _), port in zip(chat.view, chat.web_ports)
                      if host == chat.server_address[0] and port]
             anchor = (chat.history.entries[after-1]["message_id"]
-                      if 0 < after <= len(chat.history) else None)
-            data = dict(anchor=anchor, web_ports=ports, messages=chat.history.entries[after:after + 100],
-                        last=len(chat.history), online=not chat.closed and not chat.election_needed.is_set(),
+                      if 0 < after <= chat.committed else None)
+            data = dict(anchor=anchor, web_ports=ports, messages=chat.history.entries[after:min(after + 100, chat.committed)],
+                        last=chat.committed, online=not chat.closed and not chat.election_needed.is_set(),
                         term=chat.bully.term, electing=chat.election_needed.is_set(),
                         port=chat.server_address[1], role="Follower" if chat.leader else "Leader",
                         room=chat.cluster_id, view=chat.view, failure=chat.failure,
