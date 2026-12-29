@@ -55,12 +55,18 @@ class ResumeTests(unittest.TestCase):
         self.addCleanup(self.client.stop)
         self.assertTrue(self.client.ready.wait(3))
 
+    def third(self):
+        node = self.start(B, C, 8081)
+        self.wait(lambda: len(self.a.bully.voters) == 3)
+        return node
+
     def test_disconnect_replay_and_pending(self):
+        self.third()
         self.c.deliver("Bob", "first", "before")
         self.wait(lambda: self.a.committed == 1)
         self.run_client()
         self.assertEqual(self.client.cursor, 1)
-        self.blocked.add(C)
+        self.blocked.update([B, C])
         self.a.server_close()
         self.wait(lambda: not self.client.ready.is_set())
         self.c.deliver("Bob", "missing", "during")
@@ -71,12 +77,13 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(self.client.anchor, pending)
 
     def test_leader_crash_reconnect(self):
+        self.third()
         self.client.args.port = C[1]
         self.run_client()
         self.client.enqueue("before")
         self.wait(lambda: self.client.cursor == len(self.a.history) == 1)
         self.c.server_close()
-        self.wait(lambda: not self.a.leader)
+        self.wait(lambda: self.a.leader == B)
         self.client.enqueue("after")
         self.wait(lambda: self.client.cursor == 2)
         self.assertEqual([m["content"] for m in self.a.history.entries], ["before", "after"])
@@ -101,12 +108,14 @@ class ResumeTests(unittest.TestCase):
             join(C, "Alice", session)
 
     def test_crash_before_replication_retries_same_id(self):
+        self.third()
         self.client.args.port = C[1]
         self.run_client()
         self.client.enqueue("committed")
-        self.wait(lambda: self.client.cursor == self.a.committed == 1)
+        self.wait(lambda: self.client.cursor == self.a.committed == self.nodes[B].committed == 1)
         # Freeze the replica queue, leaving the sender's connection usable.
-        with patch.object(self.c.peers[A].outbox, "put_nowait"):
+        with (patch.object(self.c.peers[A].outbox, "put_nowait"),
+              patch.object(self.c.peers[B].outbox, "put_nowait")):
             mid = self.client.enqueue("pending")
             self.wait(lambda: len(self.c.history) == 2)
             self.assertEqual(self.c.committed, 1)
@@ -122,9 +131,17 @@ class ResumeTests(unittest.TestCase):
                          ["committed", "pending"])
 
     def test_crash_after_append_before_ack_keeps_existing_client(self):
+        self.third()
         self.run_client()  # connected to the surviving follower
         ack = threading.Event()
-        with patch.object(self.c, "acknowledge", side_effect=lambda *args, **kw: ack.set()):
+
+        def hold_ack(node, *args, **kwargs):
+            # B can finish first. Crash only once A (the client host) has
+            # appended the record, keeping both confirmations blocked.
+            if node == A:
+                ack.set()
+
+        with patch.object(self.c, "acknowledge", side_effect=hold_ack):
             mid = self.client.enqueue("replicated")
             self.assertTrue(ack.wait(3))
             self.assertEqual(len(self.a.history), 1)
@@ -162,14 +179,15 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(len(self.a.history), 1)
 
     def test_disconnect_is_not_an_ack_and_rejoin_commits(self):
-        with patch.object(self.c.peers[A].outbox, "put_nowait"):
+        self.third()
+        with (patch.object(self.c.peers[A].outbox, "put_nowait"),
+              patch.object(self.c.peers[B].outbox, "put_nowait")):
             self.c.deliver("Alice", "one", "pending")
         self.a.server_close()
-        self.wait(lambda: not self.c.peers)
-        self.c.deliver("Alice", "two", "next")
+        self.wait(lambda: A not in self.c.peers)
         self.assertEqual(self.c.committed, 0)
-        replacement = self.start(B, C, 8081)
-        self.wait(lambda: self.c.committed == replacement.committed == 2)
+        replacement = self.start(A, C, 8080)
+        self.wait(lambda: self.c.committed == replacement.committed == 1)
         self.assertEqual(replacement.history.entries, self.c.history.entries)
 
     def test_http_and_welcome_hide_uncommitted_suffix(self):

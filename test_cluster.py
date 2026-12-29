@@ -105,8 +105,7 @@ class ClusterTests(unittest.TestCase):
         leader.shutdown()
         leader.server_close()
         until = time.monotonic() + 5
-        while follower.leader and time.monotonic() < until:
-            time.sleep(.02)
-        self.assertIsNone(follower.leader)
-        send(client, "after")
-        self.assertEqual(receive(stream)["seq"], 2)
+        self.assertTrue(follower.election_needed.wait(3))
+        with self.assertRaises(OSError):
+            follower.publish("Alice", dict(type="CHAT", message_id="after", content="after"))
+        self.assertEqual(follower.committed, 1)

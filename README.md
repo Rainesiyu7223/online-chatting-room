@@ -1,5 +1,30 @@
 # Online Chatting Room — Group 32
 
+## Partition behavior
+
+Use **three servers** to keep chatting through a single node outage. All
+servers must run this version. The bootstrap process is a standalone room
+until a second server finishes replay. The first three admitted addresses
+(including bootstrap) become voters. Later servers can replicate and serve
+clients but cannot authorize writes or win elections. The address roster is
+separate from Group View and does not shrink on disconnect.
+
+| Voters admitted | Votes required | During a partition |
+| --- | --- | --- |
+| 1 | 1 | Local demo only, no redundancy |
+| 2 | 2 | Both sides stop writing on a 1+1 split |
+| 3 | 2 | Only the pair can commit on a 2+1 split. Three singletons stop. |
+
+A disconnected node may take time to detect the fault. Clients keep pending
+messages until a committed echo. The web API reports Paused while the local
+server lacks authority. Reconnect the original live nodes to resume after a
+partition. Avoid restarting a minority as a new bootstrap room.
+
+For a reproducible check run `python3 -m unittest -v test_partition`. It
+cuts replication sockets and blocks election and lookup traffic between
+live in-process servers. It checks the losing side's tentative tail, replay
+after healing, lost lease replies, observers and incomplete admissions.
+
 ## Quick start on two computers
 
 Use the same project files and Python 3.10+ on both machines. Stop any
@@ -19,9 +44,10 @@ broadcast and peer-to-peer traffic. No external Python packages are needed.
 Each launcher manages only its own processes. Try `crash 5004` then
 `start 5004` on B while A remains online. With B's only process down,
 its open tab must wait for that process to return. Restart B with the
-original command if you quit its launcher. If A quit and B is still
-running, use `python3 run_cluster.py --lan a --rejoin` to preserve the room.
-Running A without --rejoin starts a new room.
+original command if you quit its launcher. A hosts two voters. If A is disconnected, B alone cannot write.
+Restore connectivity while the processes are running. If both voters on A
+have crashed, restart the demo as a new room. In-memory votes and history
+do not survive a full shutdown.
 
 The launcher prints the selected LAN IP. If it picked a VPN or another
 adapter, append `--host 192.168.1.10` using this computer's own LAN IP.
@@ -78,6 +104,7 @@ Python packages are required. The Node tests are optional for development.
 | Command | What it checks |
 | --- | --- |
 | `python3 acceptance.py` | Starts and stops an isolated three-process room on temporary loopback ports. Requires TCP and UDP binding. |
+| `python3 acceptance_pause.py` | POSIX only. Pauses the original leader with SIGSTOP, verifies majority progress and resumes it with SIGCONT to compare all three logs. |
 | `python3 acceptance.py --offline` | Runs the same chat and recovery scenario with socket pairs and an in-process registry. No UDP discovery, heartbeat timers or OS process crashes. |
 | `python3 -m unittest discover -v` | Full Python suite including real loopback discovery, heartbeat and election tests. |
 | `node --test test_web.cjs` | Simulates browser requests and lost responses, including delivery before a failed response. |
@@ -167,7 +194,7 @@ python3 acceptance.py --verify 192.168.1.10:5002 192.168.1.10:5003 192.168.1.20:
 Restart all processes on this version. Use one terminal per command.
 Start one bootstrap node. Other servers join the current Leader. For a
 step-by-step demo, wait for the view to settle after each start. The
-highest numeric IP and port wins after synchronization.
+highest eligible voter by numeric IP and port wins after synchronization.
 
 ```sh
 python3 run_server.py --bootstrap --port 5002 --web-port 8080
@@ -267,12 +294,29 @@ before the winner announces COORDINATOR. Followers reconnect and replay.
 Existing client connections on surviving nodes can continue after recovery.
 An open tab on a stopped process can use a previously advertised local HTTP port.
 
-Assumptions: a trusted, connected LAN with bounded response times and
-crash-stop failures. A partition or long suspension can produce multiple
-Leaders. Restart a failed node as a fresh process. The term is in memory,
-and there is no quorum or durable commit. Messages held only by a crashed
-process can be lost. Missing ranges or conflicting surviving logs block
-recovery. There is no automatic reconciliation of divergent rooms.
+### Majority authorization and healing
+
+Bully still orders candidates by IP and port. A candidate needs recovery
+responses from a majority including itself. Even then it cannot serve
+writes until a voting follower has synchronized. That follower grants
+a lease on the current upstream TCP session. The leader requests renewal
+every 250 ms. Its one-second deadline runs from request send time, never
+from reply arrival. A grantor waits 1.4 seconds from receipt before helping
+another candidate. Each write and replica acknowledgement checks authority
+under the server lock. A lease does not replace per-message replication.
+
+A paused node probes the retained voter addresses for an active coordinator
+in the same room. It validates the committed prefix before synchronization
+and may replace a divergent tentative suffix. The original sender can
+retry by ID. Conflicting committed records or an irreconcilable election
+snapshot block recovery. Higher-priority nodes can compete again after sync.
+
+Scope is a trusted LAN, bounded monotonic clock drift, unique endpoint
+ownership and a stable, synchronized voter roster during a partition.
+This is an in-memory demo. It does not provide durable voting, safe
+concurrent voter replacement, protection against long system suspension,
+or automatic recovery after a majority loses its state. Keep addresses
+stable and restart a failed voter only against a live majority.
 
 Run `python3 -m unittest -v test_phase6` for socket-pair fault tests and
 `python3 -m unittest -v test_cluster.ClusterTests.test_loopback_bully_takeover`
@@ -369,7 +413,7 @@ All servers in a room must run this protocol version.
 ### Replication and client confirmation
 
 A follower sends a cumulative REPLICA_ACK for its contiguous in-memory log.
-With active replicas, one admitted follower's ACK is sufficient. The leader
+In this three-voter design, one admitted voting follower's ACK is sufficient. The leader
 advances its committed index and sends COMMIT to followers. SYNCED also
 acknowledges the replayed prefix. A follower never exposes a gap, even if a
 COMMIT arrives before a missing message. While waiting it retries the last
@@ -382,12 +426,9 @@ last confirmed position. A surviving copy is reconciled during election and
 deduplicated on retry. With other survivors, the winner waits for replay
 confirmation before publishing its newly recovered tail.
 
-A standalone server can commit locally with no redundancy. If the last
-replica disconnects with an outstanding write, that write and subsequent
-messages wait for a replica to rejoin. Start or restart a follower to
-resume confirmation. This protects ordering at the cost of availability.
-There is no disk persistence, partition consensus or guarantee if all
-copies of a confirmed record are lost. Keep the sender open until echo.
+Once replicated, the room cannot fall back to standalone writes. A lost
+majority pauses service even when no messages are pending. Keep the sender
+open until echo. There is no disk persistence.
 
 Run `python3 -m unittest -v test_phase7` for pre/post-replication crashes,
 lost ACK and COMMIT, rejoin and visibility tests.
@@ -430,5 +471,5 @@ queues are disconnected. The demo retains IDs in memory for the session.
 
 ## Next integration steps (proposed, not implemented)
 
-- Ordering — define partition behavior and quorum membership.
+- Ordering — persist votes and support safe voter replacement.
 - Client — consider persisting pending sends across process restarts.

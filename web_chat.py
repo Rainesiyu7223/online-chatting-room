@@ -86,10 +86,12 @@ class Handler(BaseHTTPRequestHandler):
                      if host == chat.server_address[0] and port]
             anchor = (chat.history.entries[after-1]["message_id"]
                       if 0 < after <= chat.committed else None)
+            online = chat.bully.writable()
             data = dict(anchor=anchor, web_ports=ports, messages=chat.history.entries[after:min(after + 100, chat.committed)],
-                        last=chat.committed, online=not chat.closed and not chat.election_needed.is_set(),
-                        term=chat.bully.term, electing=chat.election_needed.is_set(),
-                        port=chat.server_address[1], role="Follower" if chat.leader else "Leader",
+                        last=chat.committed, online=online,
+                        term=chat.bully.term, electing=not online,
+                        port=chat.server_address[1], role=("Paused" if not online else
+                                                    "Follower" if chat.leader else "Leader"),
                         room=chat.cluster_id, view=chat.view, failure=chat.failure,
                         beats=chat.monitor.status(chat.view))
         self.reply(200, data)

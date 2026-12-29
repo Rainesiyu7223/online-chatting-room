@@ -88,9 +88,12 @@ class ElectionTests(unittest.TestCase):
         self.stable(C, A, B)
         c.server_close()
         b.server_close()
-        self.stable(A)
-        a.publish("Alice", dict(type="CHAT", message_id="again", content="ok"))
-        self.assertEqual(len(a.history), 1)
+        self.wait(lambda: a.election_needed.is_set())
+        time.sleep(2)
+        self.assertFalse(a.bully.writable())
+        with self.assertRaises(OSError):
+            a.publish("Alice", dict(type="CHAT", message_id="again", content="ok"))
+        self.assertEqual(len(a.history), 0)
 
     def test_lost_announcement_and_second_election(self):
         a = self.start(A)
@@ -127,14 +130,15 @@ class ElectionTests(unittest.TestCase):
         from protocol import encode, receive
         c = self.start(C)
         a = self.start(A, C)
-        self.stable(C, A)
-        with self.connect(A, 2) as client, client.makefile("rb") as stream:
+        self.start(B, C)
+        self.stable(C, A, B)
+        with self.connect(A, 4) as client, client.makefile("rb") as stream:
             client.sendall(encode(dict(type="JOIN", username="Bob")))
             self.assertEqual(receive(stream)["type"], "WELCOME")
             for number in (1, 2):
                 if number == 2:
                     c.server_close()
-                    self.stable(A)
+                    self.stable(B, A)
                 client.sendall(encode(dict(type="CHAT", message_id=str(number), content="hello")))
                 self.assertEqual(receive(stream)["seq"], number)
         self.assertFalse(a.closed)

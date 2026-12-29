@@ -9,6 +9,7 @@ import socket
 import socketserver
 import sys
 import threading
+import time
 import uuid
 
 from history import History
@@ -93,6 +94,14 @@ class ChatServer(socketserver.ThreadingTCPServer):
                 if msg.get("seq") != expected:
                     raise ValueError("Incomplete initial replay")
                 log.append(msg)
+            # A recovering node cannot vote for a log missing committed data.
+            with self.lock:
+                if term is not None and (self.bully.term > term or welcome.get("term") != term
+                                         or not self.election_needed.is_set()):
+                    raise ValueError("Stale election")
+                if log.entries[:self.committed] != self.history.entries[:self.committed]:
+                    raise ValueError("Conflicting committed history")
+                self.bully.hold_until = time.monotonic() + election.HOLD
             link.sendall(encode(dict(type="SYNCED", last_seq=cursor)))
             while True:
                 msg = receive(stream)
@@ -113,12 +122,13 @@ class ChatServer(socketserver.ThreadingTCPServer):
             with self.lock:
                 if self.closed or (term is not None and (epoch != term or self.bully.term > epoch)):
                     raise ValueError("Stale coordinator")
-                for old in election.snapshot(self.history):
+                for old in self.history.entries[:self.committed]:
                     if old["seq"] > len(log) or log.entries[old["seq"] - 1] != old:
                         raise ValueError("Coordinator history conflicts with local history")
                 committed = msg.get("committed")
                 if type(committed) is not int or not self.committed <= committed <= len(log):
                     raise ValueError("Invalid admission commit index")
+                self.bully.learn(msg, view, msg["sessions"])
                 self.install(log, link, view, msg.get("sessions"), epoch, committed)
                 self.cluster_id = cluster
                 self.web_ports = msg.get("web_ports", [])
@@ -232,10 +242,18 @@ class ChatServer(socketserver.ThreadingTCPServer):
                             if view[0] != self.leader or self.server_address not in view:
                                 raise ValueError("Invalid group view")
                             self.monitor.update(view, msg.get("sessions"))
+                            self.bully.learn(msg, view, msg["sessions"])
                             self.apply_commit(msg["committed"])
                             self.view = view
                             self.web_ports = msg.get("web_ports", [])
                             self.bully.check_view()
+                    elif msg.get("type") == "LEASE":
+                        with self.lock:
+                            if (self.upstream is not link or self.election_needed.is_set()
+                                    or msg["term"] != self.bully.term):
+                                return
+                            self.bully.hold_until = time.monotonic() + election.HOLD
+                        self.send_upstream(dict(msg, type="LEASED"), expected=link)
                     elif msg.get("type") == "COMMIT":
                         with self.lock:
                             if self.upstream is not link or self.election_needed.is_set():
@@ -249,19 +267,18 @@ class ChatServer(socketserver.ThreadingTCPServer):
 
     def broadcast_view(self):
         # Called under the same lock as message sequencing and registration.
-        for addr, sid in self.monitor.sessions.items():
-            if addr != self.server_address and addr not in self.peers:
-                self.bully.departed[addr] = sid
-                self.bully.recovering.pop(addr, None)
         for addr in self.peers:
-            self.bully.departed.pop(addr, None)
             self.bully.recovering.pop(addr, None)
         self.view = (self.server_address, *sorted(self.peers))
         sessions = [self.room_id] + [self.peers[node].session for node in self.view[1:]]
         self.monitor.update(self.view, sessions)
+        if (self.bully.enabled and len(self.bully.voters) > 1
+                and self.bully.voters.keys().isdisjoint(self.peers)):
+            self.bully.pause("No voting majority")
         self.bully.check_view()
         self.web_ports = [self.web_port] + [self.peers[node].web_port for node in self.view[1:]]
         frame = dict(type="VIEW", view=self.view, sessions=sessions, web_ports=self.web_ports,
+                     voters=self.bully.roster_frame(),
                      term=self.bully.term, last_seq=len(self.history), committed=self.committed)
         for peer in self.peers.values():
             try:
@@ -315,7 +332,7 @@ class ChatServer(socketserver.ThreadingTCPServer):
         for client in tuple(self.clients):
             if client.peer != peers:
                 continue
-            if peers and batch[0]["type"] == "COMMIT" and client not in self.peers.values():
+            if peers and batch[0]["type"] in ("COMMIT", "LEASE") and client not in self.peers.values():
                 continue
             try:
                 client.outbox.put_nowait(batch)
@@ -339,11 +356,13 @@ class ChatServer(socketserver.ThreadingTCPServer):
 
     def acknowledge(self, node, peer, seq, retry=False):
         with self.lock:
-            if (self.closed or self.leader or self.election_needed.is_set()
+            if (not self.bully.writable() or self.leader
                     or self.peers.get(node) is not peer or peer not in self.clients):
                 return
             if type(seq) is not int or not 0 <= seq <= len(self.history):
                 raise ValueError("Invalid replica acknowledgement")
+            if node not in self.bully.voters and seq > self.committed:
+                return
             if retry and seq <= self.committed:
                 peer.outbox.put_nowait([dict(type="COMMIT", last_seq=self.committed)])
             else:
@@ -359,7 +378,7 @@ class ChatServer(socketserver.ThreadingTCPServer):
     def deliver(self, name, mid, body, seq=None, peer=None, link=None):
         ack = None
         with self.lock:
-            if self.closed or self.election_needed.is_set():
+            if not self.bully.writable():
                 raise OSError("Service paused")
             if link is not None and self.upstream is not link:
                 return
@@ -383,7 +402,7 @@ class ChatServer(socketserver.ThreadingTCPServer):
                 self.fanout(released, peers=True)
                 # Losing a replica cannot confirm an outstanding write. Also
                 # wait for survivors to rejoin after an election.
-                if (not self.peers and not self.bully.recovering
+                if (len(self.bully.voters) == 1 and not self.peers and not self.bully.recovering
                         and self.committed == seq - 1):
                     self.apply_commit(seq)
         if ack is not None:
@@ -431,6 +450,8 @@ class ClientHandler(socketserver.StreamRequestHandler):
             with self.server.lock:
                 if self.server.closed or self.server.election_needed.is_set() or (self.peer and self.server.leader):
                     return
+                if not self.peer and not self.server.bully.writable():
+                    return
                 kind = "READY" if self.peer else "WELCOME"
                 history = self.server.history
                 cursor = len(history) if self.peer else self.server.committed
@@ -439,7 +460,11 @@ class ClientHandler(socketserver.StreamRequestHandler):
                 if self.peer:
                     if node in self.server.view or len(self.server.view) >= 64:
                         return
-                    welcome.update(view=self.server.view, cluster=self.server.cluster_id)
+                    deadline = time.monotonic() + election.LEASE
+                    if self.server.bully.recovering and node not in self.server.bully.voters:
+                        return
+                    welcome.update(view=self.server.view, cluster=self.server.cluster_id,
+                                   term=self.server.bully.term)
                     after = 0
                 elif join.get("resume") is True:
                     if "after" in join:
@@ -463,18 +488,33 @@ class ClientHandler(socketserver.StreamRequestHandler):
                 with self.server.lock:
                     if (self.server.election_needed.is_set() or self not in self.server.clients or node in self.server.view
                             or self.session in self.server.monitor.sessions.values()
-                            or len(self.server.view) >= 64):
+                            or len(self.server.view) >= 64
+                            or time.monotonic() >= deadline):
                         return
                     # SYNCED proves the initial replay. Advance before admission
                     # so this peer learns the boundary in VIEW, never a stray COMMIT.
-                    self.server.apply_commit(cursor)
+                    voters = self.server.bully.voters
+                    if node in voters or len(voters) < 3:
+                        voters[node] = self.session
+                        self.server.apply_commit(cursor)
+                    self.deadline = deadline
                     self.server.peers[node] = self
                     self.server.broadcast_view()
             while True:
                 msg = receive(self.rfile)
                 if not self.peer and msg.get("type") == "PING":
                     with self.server.lock:
+                        if not self.server.bully.writable():
+                            return
                         self.outbox.put_nowait([dict(type="PONG", view=self.server.view)])
+                elif self.peer and msg.get("type") == "LEASED":
+                    with self.server.lock:
+                        if (self.server.peers.get(node) is self
+                                and msg.get("term") == self.server.bully.term
+                                and not self.server.election_needed.is_set()
+                                and type(msg.get("sent")) in (float, int)
+                                and msg["sent"] <= time.monotonic()):
+                            self.deadline = max(self.deadline, msg["sent"] + election.LEASE)
                 elif self.peer and msg.get("type") == "REPLICA_ACK":
                     self.server.acknowledge(node, self, msg.get("last_seq"),
                                             retry=msg.get("retry") is True)
